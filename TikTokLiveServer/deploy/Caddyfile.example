@@ -1,0 +1,4 @@
+# Replace live.example.com with your free DuckDNS hostname.
+live.example.com {
+    reverse_proxy 127.0.0.1:3000
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=azawy vision TikTok LIVE bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azawy-live
+Group=azawy-live
+WorkingDirectory=/opt/azawy-tiktok-live
+EnvironmentFile=/etc/azawy-tiktok-live.env
+ExecStart=/usr/bin/node /opt/azawy-tiktok-live/server.mjs
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/azawy-tiktok-live
+
+[Install]
+WantedBy=multi-user.target
