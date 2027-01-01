@@ -74,3 +74,17 @@
 - اللمس والماوس: `prefersPointerLocked` + اللمس بالإصبع فقط لمنع النقر المزدوج؛ تقريب بإصبعين، تمرير بإصبعين/عجلة، قصور ذاتي؛ مواقع الكمبيوتر تستقبل أحداث ماوس حقيقية (لمحاولة إصلاح محادثات تيك توك).
 - بروكسي (الإعدادات): SOCKS5 أو HTTP عبر WKWebsiteDataStore.proxyConfigurations (iOS 17+)، وكلمة المرور في Keychain. ليس VPN للنظام كله.
 ملاحظة: لم يُبنَ هذا الكود بـ Xcode ولم يُختبر على جهاز.
+
+
+## إعادة الهيكلة إلى معمارية الطبقات (Vision Pro)
+- تقسيم `MainViewController.swift` (كان ~1042 سطراً) إلى طبقات مستقلة ومنسق خفيف (~342 سطراً) وفق الحلقة الواحدة: الحساسات ← الإدراك ← الإدخال الموحّد ← الحالة ← العرض.
+- الطبقات الجديدة تحت `Sources/`:
+  - `Sensors/SensorManager.swift`: الكاميرا وARKit وبديل CoreMotion للظلام وقناع الشخص.
+  - `Perception/HandPerception.swift` و`VoiceInput.swift`: تتبع اليد بحدّي إعتاق ومعايرة بطول الكف + `HandPointerStabilizer` + `OneEuro` + الإدخال الصوتي.
+  - `Input/InputController.swift`: دوال إدخال موحّدة (`press`, `move`, `release`) مشتركة بين اليد واللمس والماوس الخارجي والتحديد بالنظر.
+  - `State/WindowManager.swift` (+ `Session.swift` و`Keychain.swift`): حالة النوافذ والترتيب على قوس والوضع الغامر ولوحة المفاتيح.
+  - `Render/SpatialRenderer.swift` (+ `Panel.swift` و`Sky.swift` و`Environments.swift`): العرض العادي ووضع النظارة (عينين)، حساب مجال الرؤية، خلفية الكاميرا وقناع الشخص والمؤشر ثلاثي الأبعاد.
+  - `Apps/`: `FloatingWindow.swift` (كانت `Windows.swift`)، `Browser.swift`، `Gallery.swift`، `Menu.swift`.
+- إضافة `ARCHITECTURE_AR.md` لشرح المعمارية ومخطط الطبقات.
+- ملاحظة: يتم التحقق من البناء الفعلي بـ Xcode عبر GitHub Actions (`.github/workflows/build.yml`) على `macos-15`.
+
