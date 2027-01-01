@@ -1,5 +1,6 @@
 import UIKit
 import ARKit
+import AVFoundation
 import CoreMotion
 import CoreImage
 
@@ -15,14 +16,24 @@ struct SensorFrame {
     let orientation: CGImagePropertyOrientation
 }
 
-/// طبقة الحساسات: الكاميرا + تتبع ARKit + حساس الحركة CoreMotion للظلام + قناع الشخص
-final class SensorManager: NSObject, ARSessionDelegate {
+/// طبقة الحساسات:
+/// 1. كاميرا الزاوية العريضة 0.5× (AVCaptureSession + CoreMotion) لمجال رؤية أكبر لليدين والقائمة
+/// 2. أو وضع ARKit العادي 1× (تتبع 6-DOF + قناع الشخص + بديل CoreMotion في الظلام)
+/// 3. أو وضع الجيروسكوب فقط عند إيقاف الكاميرا
+final class SensorManager: NSObject, ARSessionDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = ARSession()
     private let motionManager = CMMotionManager()
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
+    // كاميرا الزاوية العريضة 0.5×
+    private var captureSession: AVCaptureSession?
+    private let captureQueue = DispatchQueue(label: "ultrawide.capture", qos: .userInteractive)
+    private var ultraWideDevice: AVCaptureDevice?
+    private var ultraWideHorizontalFOV: Float = 110.0
+    private var ultraWideRunning = false
+
     private var gyroLink: CADisplayLink?
-    private var gyroPosition = simd_float3(0, 0, 0)
+    private var anchorPosition = simd_float3(0, 0, 0)
     private var referenceQuaternion: simd_quatf?
     private var lastGoodCameraTransform = matrix_identity_float4x4
     private var hasGoodCameraTransform = false
@@ -33,12 +44,20 @@ final class SensorManager: NSObject, ARSessionDelegate {
     private(set) var frameCount = 0
     private var lastForegroundFrame = 0
 
+    /// هل يحتوي هذا الآيفون على كاميرا الزاوية العريضة الخلفية (0.5×)؟
+    static var isUltraWideSupported: Bool {
+        AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) != nil
+    }
+
     var cameraDisabled = false
+    var ultraWideEnabled = SensorManager.isUltraWideSupported
+    var isUsingUltraWide: Bool { !cameraDisabled && ultraWideEnabled && SensorManager.isUltraWideSupported }
+
     var isRoomVisible: () -> Bool = { true }
     var isForegroundOcclusionEnabled: () -> Bool = { true }
     var interfaceOrientation: () -> UIInterfaceOrientation? = { nil }
 
-    /// يُستدعى مع كل إطار كاميرا/تتبع جديد من ARKit
+    /// يُستدعى مع كل إطار كاميرا/تتبع جديد (ARKit أو كاميرا الزاوية العريضة)
     var onFrame: ((SensorFrame) -> Void)?
     /// يُستدعى في وضع الجيروسكوب فقط (الكاميرا معطّلة)
     var onGyroTick: ((simd_float4x4, Int) -> Void)?
@@ -50,7 +69,7 @@ final class SensorManager: NSObject, ARSessionDelegate {
         session.delegate = self
     }
 
-    // MARK: التشغيل والإيقاف
+    // MARK: التشغيل والتبديل بين الأوضاع
 
     func startMotionFallback() {
         guard motionManager.isDeviceMotionAvailable else { return }
@@ -58,20 +77,27 @@ final class SensorManager: NSObject, ARSessionDelegate {
         motionManager.startDeviceMotionUpdates(using: .xArbitraryCorrectedZVertical)
     }
 
-    func applyCameraMode(disabled: Bool, currentHeadPosition: simd_float3) {
+    func applyCameraMode(disabled: Bool, ultraWide: Bool, currentHeadPosition: simd_float3) {
         cameraDisabled = disabled
+        ultraWideEnabled = ultraWide
         frameCount = 0
+        anchorPosition = currentHeadPosition
+
+        // أوقف أي جلسة سابقة قبل تشغيل الوضع الجديد لتفادي تعارض الكاميرا
+        gyroLink?.invalidate()
+        gyroLink = nil
+        stopUltraWideCapture()
+        session.pause()
+
         if disabled {
-            session.pause()
-            gyroPosition = currentHeadPosition
-            gyroLink?.invalidate()
             let link = CADisplayLink(target: self, selector: #selector(gyroTick))
             link.preferredFramesPerSecond = 60
             link.add(to: .main, forMode: .common)
             gyroLink = link
+        } else if ultraWide && SensorManager.isUltraWideSupported {
+            onForegroundImage?(nil)
+            startUltraWideCapture()
         } else {
-            gyroLink?.invalidate()
-            gyroLink = nil
             hasGoodCameraTransform = false
             referenceQuaternion = nil
             runARSession()
@@ -96,35 +122,157 @@ final class SensorManager: NSObject, ARSessionDelegate {
     func stop() {
         gyroLink?.invalidate()
         gyroLink = nil
+        stopUltraWideCapture()
         session.pause()
         motionManager.stopDeviceMotionUpdates()
+    }
+
+    // MARK: حساب اتجاه الرأس عبر CoreMotion
+
+    private func currentMotionTransform(flipped: Bool) -> simd_float4x4 {
+        guard let q = motionManager.deviceMotion?.attitude.quaternion else {
+            var identity = matrix_identity_float4x4
+            identity.columns.3 = simd_float4(anchorPosition, 1)
+            return identity
+        }
+        let device = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
+        // محور Z للجيروسكوب (للأعلى) → محور Y في SceneKit، ثم تدوير الشاشة الأفقية
+        let toScene = simd_quatf(angle: -.pi / 2, axis: simd_float3(1, 0, 0))
+        let screen = simd_quatf(angle: flipped ? .pi / 2 : -.pi / 2, axis: simd_float3(0, 0, 1))
+        var matrix = simd_float4x4(toScene * device * screen)
+        matrix.columns.3 = simd_float4(anchorPosition, 1)
+        return matrix
     }
 
     // MARK: وضع الجيروسكوب فقط (الكاميرا معطّلة / الظلام)
 
     @objc private func gyroTick() {
         guard cameraDisabled else { return }
-        var transform: simd_float4x4?
-        if let q = motionManager.deviceMotion?.attitude.quaternion {
-            flipped = interfaceOrientation() == .landscapeLeft
-            let device = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
-            // محور Z للجيروسكوب (للأعلى) → محور Y في SceneKit، ثم تدوير الشاشة الأفقية
-            let toScene = simd_quatf(angle: -.pi / 2, axis: simd_float3(1, 0, 0))
-            let screen = simd_quatf(angle: flipped ? .pi / 2 : -.pi / 2, axis: simd_float3(0, 0, 1))
-            var matrix = simd_float4x4(toScene * device * screen)
-            matrix.columns.3 = simd_float4(gyroPosition, 1)
-            transform = matrix
-        }
+        flipped = interfaceOrientation() == .landscapeLeft
+        let transform = currentMotionTransform(flipped: flipped)
         frameCount += 1
-        if let transform {
-            onGyroTick?(transform, frameCount)
+        onGyroTick?(transform, frameCount)
+    }
+
+    // MARK: كاميرا الزاوية العريضة 0.5× (AVCaptureSession)
+
+    private func startUltraWideCapture() {
+        guard let device = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) else {
+            runARSession()
+            return
+        }
+        ultraWideDevice = device
+        ultraWideRunning = true
+
+        captureQueue.async { [weak self] in
+            guard let self, self.ultraWideRunning else { return }
+            let cap = AVCaptureSession()
+            cap.beginConfiguration()
+            if cap.canSetSessionPreset(.hd1280x720) {
+                cap.sessionPreset = .hd1280x720
+            } else if cap.canSetSessionPreset(.high) {
+                cap.sessionPreset = .high
+            }
+
+            guard let input = try? AVCaptureDeviceInput(device: device), cap.canAddInput(input) else {
+                cap.commitConfiguration()
+                DispatchQueue.main.async { self.runARSession() }
+                return
+            }
+            cap.addInput(input)
+
+            let output = AVCaptureVideoDataOutput()
+            output.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            ]
+            output.alwaysDiscardsLateVideoFrames = true
+            output.setSampleBufferDelegate(self, queue: self.captureQueue)
+            guard cap.canAddOutput(output) else {
+                cap.commitConfiguration()
+                DispatchQueue.main.async { self.runARSession() }
+                return
+            }
+            cap.addOutput(output)
+
+            // إيقاف التكبير الرقمي وضمان أوسع زاوية ممكنة للعدسة
+            if (try? device.lockForConfiguration()) != nil {
+                device.videoZoomFactor = 1.0
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+            }
+
+            cap.commitConfiguration()
+            self.ultraWideHorizontalFOV = max(60.0, min(135.0, device.activeFormat.videoFieldOfView))
+            self.captureSession = cap
+            cap.startRunning()
         }
     }
 
-    // MARK: ARSessionDelegate
+    private func stopUltraWideCapture() {
+        ultraWideRunning = false
+        guard let cap = captureSession else { return }
+        captureSession = nil
+        ultraWideDevice = nil
+        captureQueue.async {
+            if cap.isRunning { cap.stopRunning() }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard ultraWideRunning, !cameraDisabled,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        // تحويل مجال الرؤية الأفقي للعدسة العريضة إلى مصفوفة Intrinsics تقريبية دقيقة
+        let hFovRad = ultraWideHorizontalFOV * .pi / 180.0
+        let fx = Float(width) / max(0.01, 2.0 * tan(hFovRad / 2.0))
+        let localIntrinsics = simd_float3x3(columns: (
+            simd_float3(fx, 0, 0),
+            simd_float3(0, fx, 0),
+            simd_float3(Float(width) / 2.0, Float(height) / 2.0, 1)
+        ))
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.ultraWideRunning, !self.cameraDisabled else { return }
+            self.flipped = self.interfaceOrientation() == .landscapeLeft
+            self.intrinsics = localIntrinsics
+            self.imageSize = CGSize(width: width, height: height)
+            let headTransform = self.currentMotionTransform(flipped: self.flipped)
+
+            self.frameCount += 1
+            var cameraImage: CGImage?
+            if self.isRoomVisible(), self.frameCount % 2 == 0 {
+                var image = CIImage(cvPixelBuffer: pixelBuffer)
+                if self.flipped { image = image.oriented(.down) }
+                let shrink = min(1, 1280 / max(1, image.extent.width))
+                image = image.transformed(by: CGAffineTransform(scaleX: shrink, y: shrink))
+                cameraImage = self.ciContext.createCGImage(image, from: image.extent)
+            }
+
+            let sensorFrame = SensorFrame(
+                headTransform: headTransform,
+                intrinsics: self.intrinsics,
+                imageSize: self.imageSize,
+                flipped: self.flipped,
+                frameCount: self.frameCount,
+                cameraImage: cameraImage,
+                pixelBuffer: pixelBuffer,
+                orientation: self.flipped ? .down : .up
+            )
+            self.onFrame?(sensorFrame)
+        }
+    }
+
+    // MARK: ARSessionDelegate (الوضع العادي 1×)
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard !cameraDisabled else { return }
+        guard !cameraDisabled, !ultraWideRunning else { return }
         // دعم مسك الهاتف أفقياً من الجهتين
         flipped = interfaceOrientation() == .landscapeLeft
         let roll = simd_float4x4(simd_quatf(angle: flipped ? .pi : 0, axis: simd_float3(0, 0, 1)))

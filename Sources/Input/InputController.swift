@@ -2,8 +2,8 @@ import UIKit
 import SceneKit
 import GameController
 
-/// طبقة الإدخال الموحّدة: اليد واللمس والماوس الخارجي والنظر تستدعي نفس الدوال (press / move / release).
-/// لذلك إذا فشل تتبع اليد يبقى التطبيق صالحاً للاستخدام باللمس أو الماوس.
+/// طبقة الإدخال الموحّدة: اليد (قرصة + نقر بالإصبع + قائمة الكف) واللمس والماوس الخارجي والنظر
+/// تستدعي نفس الدوال (press / move / release). لذلك إذا فشل تتبع اليد يبقى التطبيق صالحاً للاستخدام.
 final class InputController: NSObject, UIGestureRecognizerDelegate {
     private weak var renderer: SpatialRenderer?
     private weak var hostView: UIView?
@@ -22,6 +22,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate {
     private var pressPoint = CGPoint.zero
     private var lastPoint = CGPoint.zero
     private var scrolled = false
+    private var tapFlashUntil: Double = 0
 
     // التحديد بالنظر
     private var gazeKey = ""
@@ -38,6 +39,13 @@ final class InputController: NSObject, UIGestureRecognizerDelegate {
 
     var gazeEnabled = false
     var handEnabled = true
+    var fingerTapEnabled = true
+    var voiceActive = false
+
+    // أحداث إدارة القائمة باليد (كف مفتوح ← فتح وتتبع، قبضة ← إغلاق)
+    var onOpenMenu: ((Ray) -> Void)?
+    var onMoveMenu: ((Ray) -> Void)?
+    var onCloseMenu: (() -> Void)?
 
     init(renderer: SpatialRenderer, hostView: UIView) {
         self.renderer = renderer
@@ -57,6 +65,10 @@ final class InputController: NSObject, UIGestureRecognizerDelegate {
     func cleanup() {
         NotificationCenter.default.removeObserver(self)
         stopInertia()
+    }
+
+    func markMenuDetached() {
+        handStabilizer.markMenuClosedExternally()
     }
 
     // MARK: إيماءات اللمس
@@ -215,22 +227,48 @@ final class InputController: NSObject, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: دخل تتبع اليد (يستدعي press / move / release نفسها)
+    // MARK: دخل تتبع اليد (قرصة + كف مفتوح/قبضة + نقر بالإصبع)
 
-    func handleHandUpdate(point: CGPoint?, pinch: Bool) {
+    func handleHandUpdate(hands: [DetectedHand]) {
         guard handEnabled, !touching, !mouseActive, let renderer else { return }
         let now = CACurrentMediaTime()
-        let result = handStabilizer.process(point: point, pinch: pinch, now: now, fallbackPoint: mouse)
-        if let target = result.target {
+        let result = handStabilizer.process(
+            hands: hands,
+            now: now,
+            fallbackPoint: mouse,
+            fingerTapEnabled: fingerTapEnabled
+        )
+
+        // فتح / إغلاق / تتبع القائمة بالكف المفتوح والقبضة
+        if result.shouldOpenMenu, let palm = result.menuPalmTarget {
+            onOpenMenu?(renderer.mouseRay(normalizedPoint: palm))
+        } else if result.menuHoldingHand, let palm = result.menuPalmTarget {
+            onMoveMenu?(renderer.mouseRay(normalizedPoint: palm))
+        }
+        if result.shouldCloseMenu {
+            onCloseMenu?()
+        }
+
+        // تحديث موقع المؤشر
+        if let target = result.pointerTarget {
             mouseTarget = target
         }
-        switch result.event {
+
+        // تنفيذ القرص أو النقر المباشر بالإصبع عبر نفس دوال press / move / release
+        switch result.pointerEvent {
         case .pinchBegan(let anchor):
             mouse = anchor
             mouseTarget = anchor
             press(ray: renderer.mouseRay(normalizedPoint: mouse))
         case .pinchEnded:
             release()
+        case .fingerTap(let point):
+            mouse = point
+            mouseTarget = point
+            let ray = renderer.mouseRay(normalizedPoint: point)
+            press(ray: ray)
+            release()
+            tapFlashUntil = now + 0.18
         case .none:
             break
         }
@@ -242,7 +280,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate {
         guard !touching, let renderer else { return }
         // حركة ناعمة: ثابتة عند الحركة الصغيرة وسريعة عند الكبيرة
         let d = hypot(mouseTarget.x - mouse.x, mouseTarget.y - mouse.y)
-        let k = min(0.9, max(0.3, d * 12))
+        let k = min(0.9, max(0.32, d * 12))
         mouse.x += (mouseTarget.x - mouse.x) * k
         mouse.y += (mouseTarget.y - mouse.y) * k
 
@@ -258,13 +296,34 @@ final class InputController: NSObject, UIGestureRecognizerDelegate {
         hovered = target?.panel
         target?.panel.hover(at: target?.point)
 
+        let now = CACurrentMediaTime()
         if useGaze {
             let scale = updateGaze(target: target)
-            renderer.updateCursor(target: target, ray: ray, visible: visible, opacity: opacity, scale: scale)
+            let color: UIColor = voiceActive ? .systemRed : .white
+            renderer.updateCursor(target: target, ray: ray, visible: visible, opacity: opacity, scale: scale, color: color)
         } else {
             gazeKey = ""
-            let scale: Float = handStabilizer.isPinching ? 0.6 : 1
-            renderer.updateCursor(target: target, ray: ray, visible: visible, opacity: opacity, scale: scale)
+            let tapProg = handStabilizer.tapProgress
+            let isFlashing = now < tapFlashUntil
+            let scale: Float
+            let color: UIColor
+            if voiceActive {
+                scale = 1.0
+                color = .systemRed
+            } else if handStabilizer.isPinching || isFlashing {
+                scale = 0.65
+                color = .systemGreen
+            } else if tapProg > 0 {
+                scale = 1.0 + tapProg * 0.7
+                color = .systemYellow
+            } else if handStabilizer.pinchStrength > 0.45 {
+                scale = 1.0 - (handStabilizer.pinchStrength - 0.45) * 0.45
+                color = .systemCyan
+            } else {
+                scale = 1.0
+                color = .white
+            }
+            renderer.updateCursor(target: target, ray: ray, visible: visible, opacity: opacity, scale: scale, color: color)
             if handStabilizer.isPinching { move(ray: ray) }
         }
     }

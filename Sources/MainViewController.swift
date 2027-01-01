@@ -30,6 +30,26 @@ final class MainViewController: UIViewController {
         get { input?.handEnabled ?? true }
         set { input?.handEnabled = newValue }
     }
+    /// النقر المباشر بالإصبع على الصفحات والتطبيقات (محفوظ في الإعدادات)
+    var fingerTapEnabled: Bool = (UserDefaults.standard.object(forKey: "azawyFingerTapEnabled") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(fingerTapEnabled, forKey: "azawyFingerTapEnabled")
+            input?.fingerTapEnabled = fingerTapEnabled
+        }
+    }
+    /// استخدام كاميرا الزاوية العريضة 0.5× لمجال رؤية أكبر (مع رجوع تلقائي لـ ARKit إذا لم تتوفر)
+    var ultraWideEnabled: Bool = {
+        if let saved = UserDefaults.standard.object(forKey: "azawyUltraWideEnabled") as? Bool {
+            return saved && SensorManager.isUltraWideSupported
+        }
+        return SensorManager.isUltraWideSupported
+    }() {
+        didSet {
+            UserDefaults.standard.set(ultraWideEnabled, forKey: "azawyUltraWideEnabled")
+            applyCameraMode()
+        }
+    }
+    var ultraWideSupported: Bool { SensorManager.isUltraWideSupported }
     var stereo: Bool {
         get { renderer.stereo }
         set { renderer.stereo = newValue; view.setNeedsLayout() }
@@ -78,13 +98,17 @@ final class MainViewController: UIViewController {
         windowManager.menu = menu
         renderer.addNode(menu)
 
-        // 3. طبقة الإدخال الموحّدة (اللمس + الماوس + اليد + النظر)
+        // 3. طبقة الإدخال الموحّدة (اللمس + الماوس + اليد + النقر بالإصبع + النظر)
         input = InputController(renderer: renderer, hostView: view)
+        input.fingerTapEnabled = fingerTapEnabled
+        input.onOpenMenu = { [weak self] ray in self?.windowManager.openMenuOnHand(ray: ray) }
+        input.onMoveMenu = { [weak self] ray in self?.windowManager.updateMenuOnHand(ray: ray) }
+        input.onCloseMenu = { [weak self] in self?.windowManager.closeMenu() }
         input.install()
 
-        // 4. طبقة الإدراك
-        hand.onUpdate = { [weak self] point, pinch in
-            self?.input.handleHandUpdate(point: point, pinch: pinch)
+        // 4. طبقة الإدراك (يدان: إحداهما للقائمة والأخرى للتأشير والنقر والقرص)
+        hand.onUpdate = { [weak self] hands in
+            self?.input.handleHandUpdate(hands: hands)
         }
 
         // 5. طبقة الحساسات ← تحديث العرض والإدراك والإدخال في حلقة واحدة
@@ -123,11 +147,7 @@ final class MainViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
-        if cameraDisabled {
-            applyCameraMode()
-        } else {
-            sensors.runARSession()
-        }
+        applyCameraMode()
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 45, repeats: true) { [weak self] _ in
             self?.windowManager.refreshBrowsers()
@@ -159,13 +179,20 @@ final class MainViewController: UIViewController {
             // تتبع اليد يحتاج الكاميرا، فنفعّل التحديد بالنظر بدلاً منه
             gazeEnabled = true
         }
-        sensors.applyCameraMode(disabled: cameraDisabled, currentHeadPosition: renderer.head.simdPosition)
+        sensors.applyCameraMode(
+            disabled: cameraDisabled,
+            ultraWide: ultraWideEnabled,
+            currentHeadPosition: renderer.head.simdPosition
+        )
     }
 
     // MARK: تمرير عمليات النوافذ إلى مدير الحالة
 
     func face(_ node: SCNNode) { windowManager.face(node) }
-    func recenter() { windowManager.recenter() }
+    func recenter() {
+        if !menu.userMoved { input?.markMenuDetached() }
+        windowManager.recenter()
+    }
     func add(_ window: FloatingWindow) { windowManager.add(window) }
     func didClose(_ window: FloatingWindow) { windowManager.didClose(window) }
     func closeAll() { windowManager.closeAll() }
@@ -321,9 +348,11 @@ final class MainViewController: UIViewController {
 
     /// يكتب كلامك في الحقل المحدد (اضغط على حقل البحث أولاً)
     func voiceInput(for window: BrowserWindow) {
+        input?.voiceActive = true
         renderer.setCursorColor(.systemRed)
         voice.listen { [weak window] text in window?.type(text) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.input?.voiceActive = false
             self?.renderer.setCursorColor(.white)
         }
     }

@@ -10,6 +10,7 @@ final class WindowManager {
     weak var keyboard: Keyboard?
 
     var needsRecenter = true
+    var isMenuAttachedToHand = false
     var curvedScreens = true {
         didSet {
             windows.forEach {
@@ -54,6 +55,42 @@ final class WindowManager {
         face(node)
     }
 
+    /// فتح القائمة وتثبيتها على الكف المفتوح
+    func openMenuOnHand(ray: Ray) {
+        guard let menu else { return }
+        isMenuAttachedToHand = true
+        menu.userMoved = true
+        menu.removeAllActions()
+        menu.isHidden = false
+        menu.opacity = 1
+        let targetScale: Float = 0.52
+        let targetPos = ray.origin + ray.dir * 0.68 + simd_float3(0, 0.03, 0)
+        menu.simdWorldPosition = targetPos
+        menu.simdScale = simd_float3(repeating: targetScale)
+        face(menu)
+    }
+
+    /// تحديث موقع القائمة لتبقى ملتصقة بحركة اليد المفتوحة بسلاسة
+    func updateMenuOnHand(ray: Ray) {
+        guard let menu, isMenuAttachedToHand, !menu.isHidden else { return }
+        let targetPos = ray.origin + ray.dir * 0.68 + simd_float3(0, 0.03, 0)
+        menu.simdWorldPosition = simd_mix(menu.simdWorldPosition, targetPos, simd_float3(repeating: 0.28))
+        let targetScale = simd_float3(repeating: Float(0.52))
+        menu.simdScale = simd_mix(menu.simdScale, targetScale, simd_float3(repeating: 0.25))
+        face(menu)
+    }
+
+    /// إغلاق القائمة عند إغلاق اليد (القبضة)
+    func closeMenu() {
+        guard let menu else { return }
+        isMenuAttachedToHand = false
+        menu.removeAllActions()
+        menu.runAction(.sequence([
+            .fadeOut(duration: 0.16),
+            .run { node in node.isHidden = true }
+        ]))
+    }
+
     /// يرتب النوافذ في صف على قوس بزوايا محسوبة من عرض كل نافذة الحقيقي (مع شريطها) فلا تتداخل.
     /// النوافذ التي حرّكتها بيدك لا تُمسّ.
     func recenter() {
@@ -70,6 +107,10 @@ final class WindowManager {
             cursor += spans[i]
         }
         if let menu, !menu.userMoved {
+            isMenuAttachedToHand = false
+            menu.isHidden = false
+            menu.opacity = 1
+            menu.simdScale = simd_float3(repeating: 1.0)
             if auto.isEmpty {
                 place(menu, distance: 1.2, y: 0)
             } else {

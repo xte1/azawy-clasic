@@ -242,23 +242,33 @@ final class MainMenu: Panel {
                 }
             case .settings:
                 // مركز التحكم
-                let items: [(String, String, Bool, () -> Void)] = [
+                var items: [(String, String, Bool, () -> Void)] = [
                     ("وضع النظارة", "eyeglasses", c.stereo, { [weak c] in c?.stereo.toggle() }),
                     ("التحديد بالنظر", "eye.fill", c.gazeEnabled, { [weak c] in c?.gazeEnabled.toggle() }),
                     ("تتبع اليد", "hand.raised.fill", c.handEnabled, { [weak c] in c?.handEnabled.toggle() }),
+                    ("النقر بالإصبع", "hand.point.up.left.fill", c.fingerTapEnabled, { [weak c] in c?.fingerTapEnabled.toggle() }),
+                    ("الزاوية العريضة 0.5×", "camera.metering.matrix", c.ultraWideEnabled, { [weak c] in c?.ultraWideEnabled.toggle() }),
                     ("الشخص أمام النوافذ", "person.fill", c.foregroundOcclusionEnabled, { [weak c] in c?.foregroundOcclusionEnabled.toggle() }),
                     ("انحناء الشاشات", "tv.fill", c.curvedScreens, { [weak c] in c?.curvedScreens.toggle() }),
                     ("الكاميرا", "camera.fill", !c.cameraDisabled, { [weak c] in c?.cameraDisabled.toggle() }),
                     ("بروكسي / VPN", "network", c.proxyEnabled, { [weak c] in c?.configureProxy() })
                 ]
+                if !c.ultraWideSupported {
+                    items.removeAll { $0.0 == "الزاوية العريضة 0.5×" }
+                }
+                let rows = (items.count + 1) / 2
+                let compact = rows >= 5
+                let rowStep: CGFloat = compact ? 82 : 102
+                let rowH: CGFloat = compact ? 74 : 92
+                let dotSize: CGFloat = compact ? 52 : 60
                 for (i, item) in items.enumerated() {
-                    let r = CGRect(x: 48 + CGFloat(i % 2) * 360, y: 76 + CGFloat(i / 2) * 102, width: 344, height: 92)
-                    UIKitDraw.glass(r, 30)
-                    let dot = CGRect(x: r.maxX - 82, y: r.midY - 30, width: 60, height: 60)
+                    let r = CGRect(x: 48 + CGFloat(i % 2) * 360, y: (compact ? 74 : 76) + CGFloat(i / 2) * rowStep, width: 344, height: rowH)
+                    UIKitDraw.glass(r, compact ? 26 : 30)
+                    let dot = CGRect(x: r.maxX - dotSize - 18, y: r.midY - dotSize / 2, width: dotSize, height: dotSize)
                     UIKitDraw.orb(dot, active: item.2)
-                    UIKitDraw.symbol(item.1, center: CGPoint(x: dot.midX, y: dot.midY), size: 25, color: item.2 ? .white : UIColor(white: 0.75, alpha: 1))
-                    UIKitDraw.text(item.0, in: CGRect(x: r.minX + 10, y: r.minY + 12, width: 240, height: 34), size: 23, bold: true)
-                    UIKitDraw.text(item.2 ? "مفعّل" : "متوقف", in: CGRect(x: r.minX + 10, y: r.minY + 48, width: 240, height: 30), size: 18)
+                    UIKitDraw.symbol(item.1, center: CGPoint(x: dot.midX, y: dot.midY), size: compact ? 22 : 25, color: item.2 ? .white : UIColor(white: 0.75, alpha: 1))
+                    UIKitDraw.text(item.0, in: CGRect(x: r.minX + 10, y: r.minY + (compact ? 9 : 12), width: 242, height: compact ? 30 : 34), size: compact ? 20 : 23, bold: true)
+                    UIKitDraw.text(item.2 ? "مفعّل" : "متوقف", in: CGRect(x: r.minX + 10, y: r.minY + (compact ? 40 : 48), width: 242, height: compact ? 26 : 30), size: compact ? 16 : 18)
                     spots.append(Hotspot(rect: r) { [weak self] in item.3(); self?.reload() })
                 }
             }

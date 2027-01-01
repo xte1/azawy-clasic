@@ -263,11 +263,12 @@ final class SpatialRenderer {
 
     // MARK: المؤشر ثلاثي الأبعاد
 
-    func updateCursor(target: Hit?, ray: Ray, visible: Bool, opacity: CGFloat, scale: Float) {
+    func updateCursor(target: Hit?, ray: Ray, visible: Bool, opacity: CGFloat, scale: Float, color: UIColor = .white) {
         cursor.simdPosition = target.map { $0.world - ray.dir * 0.01 } ?? ray.origin + ray.dir * 1.2
         cursor.isHidden = !visible
         cursor.opacity = opacity
         cursor.simdScale = simd_float3(repeating: scale)
+        cursor.geometry?.firstMaterial?.diffuse.contents = color
     }
 
     func setCursorColor(_ color: UIColor) {
